@@ -2,6 +2,7 @@ import { randomBytes, createHash, scrypt as scryptCallback, timingSafeEqual } fr
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { Pool, type PoolClient } from "pg";
 import type { Member, WalletData } from "../wallet";
 
 const scrypt = promisify(scryptCallback);
@@ -23,15 +24,66 @@ export type Store = { version: 1; couples: CoupleRecord[] };
 export type Session = { couple: CoupleRecord; member: Member; tokenHash: string };
 
 let writeQueue: Promise<void> = Promise.resolve();
+let postgresPool: Pool | undefined;
+let tableReady: Promise<void> | undefined;
+
+function emptyStore(): Store { return { version: 1, couples: [] }; }
+
+function parseStore(value: unknown): Store {
+  const parsed: unknown = typeof value === "string" ? JSON.parse(value) : value;
+  if (parsed && typeof parsed === "object" && (parsed as Store).version === 1 && Array.isArray((parsed as Store).couples)) return parsed as Store;
+  throw new Error("รูปแบบข้อมูลบนเซิร์ฟเวอร์ไม่ถูกต้อง");
+}
+
+function getPostgresPool(): Pool | null {
+  const connectionString = process.env.DATABASE_URL || process.env.POSTGRES_URL;
+  if (!connectionString) {
+    if (process.env.VERCEL) throw new Error("ต้องเชื่อมฐานข้อมูล Postgres และตั้งค่า DATABASE_URL บน Vercel");
+    return null;
+  }
+  postgresPool ??= new Pool({ connectionString, max: 3 });
+  return postgresPool;
+}
+
+async function ensureTable(pool: Pool) {
+  tableReady ??= pool.query("CREATE TABLE IF NOT EXISTS couple_wallet_store (id integer PRIMARY KEY CHECK (id = 1), data jsonb NOT NULL)")
+    .then(() => undefined)
+    .catch((error: unknown) => { tableReady = undefined; throw error; });
+  await tableReady;
+}
+
+async function updatePostgres<T>(pool: Pool, mutate: (store: Store) => Promise<T> | T): Promise<T> {
+  await ensureTable(pool);
+  const client: PoolClient = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("INSERT INTO couple_wallet_store (id, data) VALUES (1, $1::jsonb) ON CONFLICT (id) DO NOTHING", [JSON.stringify(emptyStore())]);
+    const result = await client.query<{ data: Store }>("SELECT data FROM couple_wallet_store WHERE id = 1 FOR UPDATE");
+    const store = parseStore(result.rows[0].data);
+    const output = await mutate(store);
+    await client.query("UPDATE couple_wallet_store SET data = $1::jsonb WHERE id = 1", [JSON.stringify(store)]);
+    await client.query("COMMIT");
+    return output;
+  } catch (error) {
+    try { await client.query("ROLLBACK"); } catch { /* Preserve the original error. */ }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
 
 export async function readStore(): Promise<Store> {
+  const pool = getPostgresPool();
+  if (pool) {
+    await ensureTable(pool);
+    const result = await pool.query<{ data: Store }>("SELECT data FROM couple_wallet_store WHERE id = 1");
+    return result.rows.length ? parseStore(result.rows[0].data) : emptyStore();
+  }
   try {
     const raw = await readFile(DATA_FILE, "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && (parsed as Store).version === 1 && Array.isArray((parsed as Store).couples)) return parsed as Store;
-    throw new Error("รูปแบบข้อมูลบนเซิร์ฟเวอร์ไม่ถูกต้อง");
+    return parseStore(raw);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, couples: [] };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyStore();
     throw error;
   }
 }
@@ -44,6 +96,8 @@ async function saveStore(store: Store) {
 }
 
 export async function updateStore<T>(mutate: (store: Store) => Promise<T> | T): Promise<T> {
+  const pool = getPostgresPool();
+  if (pool) return updatePostgres(pool, mutate);
   const previous = writeQueue;
   let release!: () => void;
   writeQueue = new Promise<void>((resolve) => { release = resolve; });
